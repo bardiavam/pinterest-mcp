@@ -37,7 +37,21 @@ export interface Pin {
   link?: string;
   domain?: string;
   pinner?: string;
+  query?: string;
   board?: { id?: string; name?: string; url?: string };
+}
+
+export interface AuthEnsureResult {
+  authenticated: boolean;
+  mode: "authenticated" | "guest";
+  readyForDiscovery: boolean;
+  readyForAccountTools: boolean;
+  recoveredVia?: "memory" | "session-file" | "env-cookies" | "local-export" | "browser-profile" | "credentials";
+  actionNeeded: "none" | "call_auth_login";
+  agentGuidance: string;
+  username?: string;
+  hasSavedBrowserProfile: boolean;
+  sessionPath: string;
 }
 
 export interface Board {
@@ -274,18 +288,23 @@ async function waitForDevToolsPort(profileDir: string, child: ChildProcess, time
 export class PinterestClient {
   public readonly sessionPath: string;
   private readonly fetchFn: typeof fetch;
+  private readonly allowSilentBrowserRecovery: boolean;
   private cookies: Cookie[] = [];
   private appVersion?: string;
   private username?: string;
   private updatedAt?: string;
+  private lastVerifiedAt = 0;
+  private recoveryInFlight: Promise<AuthEnsureResult["recoveredVia"] | null> | null = null;
   private loginState: { state: "idle" | "waiting" | "done" | "error"; message?: string; startedAt?: string } = {
     state: "idle",
   };
 
-  constructor(opts: { homeDir?: string; fetchImpl?: typeof fetch } = {}) {
+  constructor(opts: { homeDir?: string; fetchImpl?: typeof fetch; allowSilentBrowserRecovery?: boolean } = {}) {
     const home = opts.homeDir ?? process.env.PINTEREST_MCP_HOME ?? path.join(os.homedir(), ".pinterest-mcp");
     this.sessionPath = path.join(home, "session.json");
     this.fetchFn = opts.fetchImpl ?? globalThis.fetch.bind(globalThis);
+    // Disable launching a local Chrome during unit tests with custom mocked fetch unless explicitly enabled.
+    this.allowSilentBrowserRecovery = opts.allowSilentBrowserRecovery ?? !opts.fetchImpl;
     this.loadSession();
   }
 
@@ -293,10 +312,31 @@ export class PinterestClient {
     return isAuthedCookies(this.cookies);
   }
 
+  public get hasSavedBrowserProfile(): boolean {
+    try {
+      return fs.existsSync(this.browserProfileDir) && fs.readdirSync(this.browserProfileDir).length > 0;
+    } catch {
+      return false;
+    }
+  }
+
   public getStatus() {
+    const authed = this.isAuthenticated;
+    const hasProfile = this.hasSavedBrowserProfile;
+    const hasEnvCreds = Boolean(process.env.PINTEREST_EMAIL && process.env.PINTEREST_PASSWORD);
+    const agentGuidance = authed
+      ? "Authenticated and ready for all tools (discovery, personal boards, home feed, and writes). Do not ask the user to log in."
+      : hasProfile || hasEnvCreds
+        ? "Currently in guest mode. Public search/discovery tools work immediately without login. For personal boards or write tools, call auth_ensure first so the MCP silently recovers the saved session before ever asking the user to log in."
+        : "Currently in guest mode. Public search/discovery tools (search_pins, bulk_search_pins, curate_design_references, get_pin, get_related_pins, bulk_download_pins) work immediately without login. Only call auth_login if the user needs private boards, home feed, or saving pins.";
+
     return {
-      authenticated: this.isAuthenticated,
-      mode: this.isAuthenticated ? ("authenticated" as const) : ("guest" as const),
+      authenticated: authed,
+      mode: authed ? ("authenticated" as const) : ("guest" as const),
+      readyForDiscovery: true,
+      readyForAccountTools: authed,
+      hasSavedBrowserProfile: hasProfile,
+      hasCredentialEnv: hasEnvCreds,
       username: this.username,
       cookieCount: this.cookies.length,
       hasCsrfToken: this.cookies.some((c) => c.name === "csrftoken"),
@@ -304,27 +344,44 @@ export class PinterestClient {
       updatedAt: this.updatedAt,
       sessionPath: this.sessionPath,
       login: this.loginState,
+      agentGuidance,
     };
   }
 
-  private loadSession(): void {
+  private loadSession(): boolean {
     try {
       if (fs.existsSync(this.sessionPath)) {
         const data = JSON.parse(fs.readFileSync(this.sessionPath, "utf8")) as SessionData;
-        if (Array.isArray(data.cookies)) {
+        if (Array.isArray(data.cookies) && data.cookies.length > 0) {
           this.cookies = data.cookies;
           this.appVersion = data.appVersion;
           this.username = data.username;
           this.updatedAt = data.updatedAt;
-          return;
+          return true;
         }
       }
     } catch {
       // ignore corrupt session file
     }
     if (process.env.PINTEREST_COOKIES) {
-      this.cookies = parseCookies(process.env.PINTEREST_COOKIES);
+      const parsed = parseCookies(process.env.PINTEREST_COOKIES);
+      if (parsed.length > 0) {
+        this.cookies = parsed;
+        return true;
+      }
     }
+    if (process.env.PINTEREST_COOKIES_FILE && fs.existsSync(process.env.PINTEREST_COOKIES_FILE)) {
+      try {
+        const parsed = parseCookies(fs.readFileSync(process.env.PINTEREST_COOKIES_FILE, "utf8"));
+        if (parsed.length > 0) {
+          this.cookies = parsed;
+          return true;
+        }
+      } catch {
+        // ignore unreadable cookie file
+      }
+    }
+    return false;
   }
 
   private saveSession(): void {
@@ -367,30 +424,188 @@ export class PinterestClient {
   }
 
   /** Check the saved cookies actually work against Pinterest. */
-  public async verifySession(): Promise<boolean> {
+  public async verifySession(forceCheck = false): Promise<boolean> {
     if (!this.isAuthenticated) return false;
+    if (!forceCheck && this.lastVerifiedAt > 0 && Date.now() - this.lastVerifiedAt < 5 * 60 * 1000) {
+      return true;
+    }
     try {
-      await this.getMyProfile();
+      const settings = await this.rawRequest("GET", "UserSettingsResource", "get", "/settings/", {}, "www/settings.js");
+      const username = settings.data?.username ?? this.username;
+      if (!username) return false;
+      this.username = username;
+      this.lastVerifiedAt = Date.now();
+      this.saveSession();
       return true;
     } catch {
+      this.lastVerifiedAt = 0;
       return false;
     }
   }
 
   /**
-   * Start login in the background and return immediately (so MCP tool calls never time out).
-   * Poll `getStatus().login` / the auth_status tool to see when it's done.
+   * Agent-first silent authentication recovery cascade (never opens a visible window for the user):
+   * 1. Reuse verified in-memory session
+   * 2. Hot-reload session.json from disk (in case another process refreshed it)
+   * 3. Adopt PINTEREST_COOKIES / PINTEREST_COOKIES_FILE / local ~/PinterestPersonal exports
+   * 4. Silently refresh cookies headless from the persistent ~/.pinterest-mcp/browser-profile
+   * 5. Optional headless credential login if PINTEREST_EMAIL + PINTEREST_PASSWORD env vars are set
    */
-  public startLogin(opts: { executablePath?: string; timeoutMs?: number; force?: boolean } = {}) {
+  public async recoverSessionSilently(opts: { executablePath?: string } = {}): Promise<AuthEnsureResult["recoveredVia"] | null> {
+    if (this.recoveryInFlight) return this.recoveryInFlight;
+    this.recoveryInFlight = this._recoverSessionSilently(opts).finally(() => {
+      this.recoveryInFlight = null;
+    });
+    return this.recoveryInFlight;
+  }
+
+  private async _recoverSessionSilently(opts: { executablePath?: string }): Promise<AuthEnsureResult["recoveredVia"] | null> {
+    if (await this.verifySession()) return "memory";
+
+    // Tier 1: Hot-reload session.json from disk
+    const prevCookieSig = this.cookies.map((c) => `${c.name}=${c.value}`).join(";");
+    if (fs.existsSync(this.sessionPath)) {
+      try {
+        const data = JSON.parse(fs.readFileSync(this.sessionPath, "utf8")) as SessionData;
+        if (Array.isArray(data.cookies) && isAuthedCookies(data.cookies)) {
+          const nextSig = data.cookies.map((c) => `${c.name}=${c.value}`).join(";");
+          if (nextSig !== prevCookieSig || !this.isAuthenticated) {
+            this.cookies = data.cookies;
+            this.appVersion = data.appVersion;
+            this.username = data.username;
+            this.updatedAt = data.updatedAt;
+            if (await this.verifySession(true)) return "session-file";
+          }
+        }
+      } catch {
+        // ignore corrupt session file
+      }
+    }
+
+    // Tier 2: Check env vars (PINTEREST_COOKIES / PINTEREST_COOKIES_FILE)
+    const envRaw =
+      process.env.PINTEREST_COOKIES ??
+      (process.env.PINTEREST_COOKIES_FILE && fs.existsSync(process.env.PINTEREST_COOKIES_FILE)
+        ? fs.readFileSync(process.env.PINTEREST_COOKIES_FILE, "utf8")
+        : undefined);
+    if (envRaw) {
+      const parsed = parseCookies(envRaw);
+      if (isAuthedCookies(parsed)) {
+        this.cookies = parsed;
+        this.appVersion = undefined;
+        if (await this.verifySession(true)) return "env-cookies";
+      }
+    }
+
+    // Tier 2b: Auto-discover local Pinterest session export files (e.g. ~/PinterestPersonal/pinterest-session-*.json)
+    if (this.allowSilentBrowserRecovery) {
+      const personalDir = path.join(os.homedir(), "PinterestPersonal");
+      if (fs.existsSync(personalDir)) {
+        try {
+          const candidates = fs
+            .readdirSync(personalDir)
+            .filter((f) => f.endsWith(".json") && f.toLowerCase().includes("pinterest"))
+            .map((f) => {
+              const full = path.join(personalDir, f);
+              return { full, mtime: fs.statSync(full).mtimeMs };
+            })
+            .sort((a, b) => b.mtime - a.mtime);
+          for (const c of candidates.slice(0, 3)) {
+            const parsed = parseCookies(fs.readFileSync(c.full, "utf8"));
+            if (isAuthedCookies(parsed)) {
+              this.cookies = parsed;
+              this.appVersion = undefined;
+              if (await this.verifySession(true)) return "local-export";
+            }
+          }
+        } catch {
+          // ignore unreadable personal export dir
+        }
+      }
+    }
+
+    // Tier 3: Headless silent cookie adoption & refresh from persistent ~/.pinterest-mcp/browser-profile
+    if (this.allowSilentBrowserRecovery && this.hasSavedBrowserProfile) {
+      const exe = findLocalBrowsers(opts.executablePath ?? process.env.PINTEREST_BROWSER)[0];
+      if (exe && (await this.adoptProfileCookies(exe, this.browserProfileDir, true))) {
+        if (await this.verifySession(true)) return "browser-profile";
+      }
+    }
+
+    // Tier 4: Optional unattended headless credential login if env credentials are provided
+    if (this.allowSilentBrowserRecovery && process.env.PINTEREST_EMAIL && process.env.PINTEREST_PASSWORD) {
+      if (await this.loginHeadlessWithCredentials(process.env.PINTEREST_EMAIL, process.env.PINTEREST_PASSWORD, opts.executablePath)) {
+        if (await this.verifySession(true)) return "credentials";
+      }
+    }
+
+    return null;
+  }
+
+  /**
+   * Agent-facing auth helper: silently ensures the best available session without bothering the user.
+   * For discovery (requireAccount=false), never prompts the user. For account tools, only asks for
+   * interactive auth_login if every silent recovery tier failed.
+   */
+  public async ensureAuth(opts: { requireAccount?: boolean; executablePath?: string } = {}): Promise<AuthEnsureResult> {
+    const recoveredVia = await this.recoverSessionSilently({ executablePath: opts.executablePath });
+    const authed = Boolean(recoveredVia) || this.isAuthenticated;
+    const requireAccount = Boolean(opts.requireAccount);
+
+    if (authed) {
+      return {
+        authenticated: true,
+        mode: "authenticated",
+        readyForDiscovery: true,
+        readyForAccountTools: true,
+        ...(recoveredVia ? { recoveredVia } : {}),
+        actionNeeded: "none",
+        agentGuidance: `Ready as @${this.username ?? "account"} (recovered via ${recoveredVia ?? "session"}). Proceed directly with your task.`,
+        username: this.username,
+        hasSavedBrowserProfile: this.hasSavedBrowserProfile,
+        sessionPath: this.sessionPath,
+      };
+    }
+
+    return {
+      authenticated: false,
+      mode: "guest",
+      readyForDiscovery: true,
+      readyForAccountTools: false,
+      actionNeeded: requireAccount ? "call_auth_login" : "none",
+      agentGuidance: requireAccount
+        ? "All silent recovery paths failed and this operation requires a signed-in Pinterest account. Call auth_login once so the user can sign in, then retry."
+        : "Guest mode is ready for search_pins, bulk_search_pins, curate_design_references, get_pin, get_related_pins, and bulk_download_pins. Proceed immediately without asking the user to log in.",
+      hasSavedBrowserProfile: this.hasSavedBrowserProfile,
+      sessionPath: this.sessionPath,
+    };
+  }
+
+  /**
+   * Start login in the background and return immediately (so MCP tool calls never time out).
+   * Always tries silent agent recovery first unless force=true.
+   */
+  public async startLogin(opts: { executablePath?: string; timeoutMs?: number; force?: boolean } = {}) {
+    if (!opts.force) {
+      const recovered = await this.recoverSessionSilently({ executablePath: opts.executablePath });
+      if (recovered) {
+        this.loginState = {
+          state: "done",
+          message: `Restored session silently via ${recovered}${this.username ? ` as @${this.username}` : ""}.`,
+        };
+        return { ...this.getStatus(), recoveredVia: recovered, note: this.loginState.message };
+      }
+    }
+
     if (this.loginState.state !== "waiting") {
       this.loginState = {
         state: "waiting",
         startedAt: new Date().toISOString(),
         message:
-          "A browser window is open at pinterest.com/login. Sign in normally (Google/Apple/email all work). " +
-          "When you're signed in, close the window. Then call auth_status to check.",
+          "Silent recovery could not find an active session. A browser window is open at pinterest.com/login. " +
+          "Sign in normally (Google/Apple/email all work), then close the window. Call auth_status to confirm.",
       };
-      this.login(opts)
+      this.login({ ...opts, skipSilentCheck: true })
         .then((r) => {
           this.loginState = { state: "done", message: `Logged in${r.username ? ` as @${r.username}` : ""}.` };
         })
@@ -403,15 +618,17 @@ export class PinterestClient {
 
   /**
    * Simple login:
-   * 1. If saved cookies still work -> done, nothing opens.
-   * 2. Otherwise open YOUR installed Chrome/Edge/Brave (plain window, own profile folder,
-   *    no automation flags) at pinterest.com/login. Sign in however you like.
-   * 3. As soon as Pinterest marks the session logged in, cookies are saved and the window closes.
-   * The browser profile is kept, so next time it's instant (already signed in -> window flashes and closes).
+   * 1. Unless force=true, runs the full silent agent recovery cascade (memory, disk, env, persistent browser profile).
+   * 2. Only if all silent tiers fail, opens YOUR installed Chrome/Edge/Brave (plain window, own profile folder,
+   *    no automation flags) at pinterest.com/login so Google/Apple sign-in work cleanly.
+   * 3. Reads and persists refreshed Pinterest cookies once signed in.
    */
-  public async login(opts: { executablePath?: string; timeoutMs?: number; force?: boolean } = {}) {
-    if (!opts.force && (await this.verifySession())) {
-      return { ...this.getStatus(), note: "Already logged in — saved session is valid." };
+  public async login(opts: { executablePath?: string; timeoutMs?: number; force?: boolean; skipSilentCheck?: boolean } = {}) {
+    if (!opts.force && !opts.skipSilentCheck) {
+      const recovered = await this.recoverSessionSilently({ executablePath: opts.executablePath });
+      if (recovered) {
+        return { ...this.getStatus(), recoveredVia: recovered, note: `Session ready via ${recovered}.` };
+      }
     }
 
     const timeoutMs = opts.timeoutMs ?? 5 * 60 * 1000;
@@ -421,12 +638,7 @@ export class PinterestClient {
 
     if (!exe) return this.loginWithPlaywright(profileDir, timeoutMs);
 
-    // 1. Maybe the browser profile is already signed in (instant re-login, nothing visible).
-    if (!opts.force && (await this.adoptProfileCookies(exe, profileDir))) {
-      return { ...this.getStatus(), note: "Restored session from saved browser profile." };
-    }
-
-    // 2. Plain visible browser window: NO remote debugging / automation while you sign in,
+    // 1. Plain visible browser window: NO remote debugging / automation while you sign in,
     //    so Google/Apple sign-in see a completely normal browser.
     console.error(
       `[pinterest-mcp] Opening ${path.basename(exe)} at pinterest.com/login.\n` +
@@ -459,13 +671,64 @@ export class PinterestClient {
     }
     await waitForProfileUnlock(profileDir);
 
-    // 3. Re-open the same profile invisibly just to read the Pinterest cookies, then close it.
-    if (await this.adoptProfileCookies(exe, profileDir)) return this.getStatus();
+    // 2. Re-open the same profile invisibly just to read the Pinterest cookies, then close it.
+    if (await this.adoptProfileCookies(exe, profileDir, false)) return this.getStatus();
     throw new Error("Didn't find a logged-in Pinterest session. Run login again and finish signing in before closing.");
   }
 
-  /** Launch the dedicated profile headless, read Pinterest cookies, save them if logged in. */
-  private async adoptProfileCookies(exe: string, profileDir: string): Promise<boolean> {
+  /**
+   * Optional silent headless email/password login into the dedicated profile when PINTEREST_EMAIL & PINTEREST_PASSWORD
+   * are provided in the environment. Stops cleanly without attempting to bypass any CAPTCHA/2FA challenge.
+   */
+  private async loginHeadlessWithCredentials(email: string, password: string, executablePath?: string): Promise<boolean> {
+    const profileDir = this.browserProfileDir;
+    fs.mkdirSync(profileDir, { recursive: true });
+    const exe = findLocalBrowsers(executablePath ?? process.env.PINTEREST_BROWSER)[0];
+    const { chromium } = await import("playwright-core");
+    let ctx: Awaited<ReturnType<typeof chromium.launchPersistentContext>> | undefined;
+    try {
+      ctx = await chromium.launchPersistentContext(profileDir, {
+        headless: true,
+        ...(exe ? { executablePath: exe } : {}),
+        viewport: { width: 1280, height: 800 },
+      });
+      const page = ctx.pages()[0] ?? (await ctx.newPage());
+      await page.goto(`${BASE}/login/`, { waitUntil: "domcontentloaded", timeout: 20_000 });
+      await page.waitForSelector('input[name="id"], input[type="email"]', { timeout: 8_000 });
+      await page.fill('input[name="id"], input[type="email"]', email);
+      await page.fill('input[name="password"], input[type="password"]', password);
+      await page.click('button[type="submit"]');
+
+      // Wait briefly for auth cookies; bail immediately if a CAPTCHA/challenge appears
+      for (let i = 0; i < 15; i++) {
+        const hasChallenge = await page
+          .locator('iframe[src*="recaptcha"], iframe[src*="hcaptcha"], iframe[src*="turnstile"]')
+          .count()
+          .catch(() => 0);
+        if (hasChallenge > 0) return false;
+
+        const cookies = await ctx.cookies([BASE, "https://pinterest.com"]).catch(() => []);
+        const mapped = cookies.map((c) => ({ name: c.name, value: c.value, domain: c.domain, path: c.path }));
+        if (isAuthedCookies(mapped) && mapped.some((c) => c.name === "_auth" && c.value === "1")) {
+          this.cookies = mapped;
+          this.appVersion = undefined;
+          this.username = undefined;
+          this.saveSession();
+          return true;
+        }
+        await new Promise((r) => setTimeout(r, 1000));
+      }
+      return false;
+    } catch {
+      return false;
+    } finally {
+      await ctx?.close().catch(() => {});
+      await waitForProfileUnlock(profileDir);
+    }
+  }
+
+  /** Launch the dedicated profile headless, optionally touch Pinterest to refresh rotating cookies, then save them. */
+  private async adoptProfileCookies(exe: string, profileDir: string, refreshOnSite = false): Promise<boolean> {
     const { chromium } = await import("playwright-core");
     fs.rmSync(path.join(profileDir, "DevToolsActivePort"), { force: true });
     const child = spawn(
@@ -484,7 +747,16 @@ export class PinterestClient {
     try {
       const port = await waitForDevToolsPort(profileDir, child, 20_000);
       browser = await chromium.connectOverCDP(`http://127.0.0.1:${port}`);
-      const cookies = (await browser.contexts()[0].cookies([BASE, "https://pinterest.com"])).filter((c) =>
+      const ctx = browser.contexts()[0];
+      if (!ctx) return false;
+
+      if (refreshOnSite) {
+        const page = ctx.pages()[0] ?? (await ctx.newPage());
+        await page.goto(`${BASE}/`, { waitUntil: "domcontentloaded", timeout: 15_000 }).catch(() => {});
+        await new Promise((r) => setTimeout(r, 800));
+      }
+
+      const cookies = (await ctx.cookies([BASE, "https://pinterest.com"])).filter((c) =>
         c.domain.includes("pinterest")
       );
       const mapped = cookies.map((c) => ({ name: c.name, value: c.value, domain: c.domain, path: c.path }));
@@ -492,9 +764,10 @@ export class PinterestClient {
       this.cookies = mapped;
       this.appVersion = undefined; // re-read on next request
       this.username = undefined;
+      this.lastVerifiedAt = 0;
       this.saveSession();
       await this.getMyProfile().catch(() => {});
-      console.error(`[pinterest-mcp] Logged in${this.username ? ` as @${this.username}` : ""}. Session saved.`);
+      console.error(`[pinterest-mcp] Session restored silently${this.username ? ` as @${this.username}` : ""}.`);
       return true;
     } catch {
       return false;
@@ -544,8 +817,8 @@ export class PinterestClient {
     }
   }
 
-  private async ensureBootstrapped(): Promise<void> {
-    if (this.appVersion && this.cookies.some((c) => c.name === "csrftoken")) return;
+  private async ensureBootstrapped(force = false): Promise<void> {
+    if (!force && this.appVersion && this.cookies.some((c) => c.name === "csrftoken")) return;
     const headers: Record<string, string> = { "User-Agent": UA, Accept: "text/html" };
     if (this.cookies.length > 0) {
       headers.Cookie = this.cookies.map((c) => `${c.name}=${c.value}`).join("; ");
@@ -588,7 +861,7 @@ export class PinterestClient {
     };
   }
 
-  private async request(
+  private async rawRequest(
     method: "GET" | "POST",
     resource: string,
     action: "get" | "create" | "update" | "delete",
@@ -596,9 +869,6 @@ export class PinterestClient {
     options: Record<string, unknown>,
     pwsHandler: string
   ): Promise<{ data: any; bookmark?: string }> {
-    if (method === "POST" && !this.isAuthenticated) {
-      throw new PinterestError("Authentication required. Run login first.", 401, resource);
-    }
     await this.ensureBootstrapped();
 
     const payload = JSON.stringify({ options, context: {} });
@@ -633,6 +903,48 @@ export class PinterestClient {
       data: rr?.data ?? json,
       bookmark: typeof bm === "string" && bm !== "-end-" ? bm : undefined,
     };
+  }
+
+  private async request(
+    method: "GET" | "POST",
+    resource: string,
+    action: "get" | "create" | "update" | "delete",
+    sourceUrl: string,
+    options: Record<string, unknown>,
+    pwsHandler: string
+  ): Promise<{ data: any; bookmark?: string }> {
+    if (method === "POST" && !this.isAuthenticated) {
+      await this.recoverSessionSilently();
+      if (!this.isAuthenticated) {
+        throw new PinterestError("Authentication required. Call auth_ensure or auth_login first.", 401, resource);
+      }
+    }
+
+    try {
+      return await this.rawRequest(method, resource, action, sourceUrl, options, pwsHandler);
+    } catch (err) {
+      if (!(err instanceof PinterestError) || (err.status !== 401 && err.status !== 403)) {
+        throw err;
+      }
+
+      // Automatic silent recovery & single retry before ever surfacing an auth failure to the agent/user
+      this.lastVerifiedAt = 0;
+      const recovered = await this.recoverSessionSilently();
+      if (recovered) {
+        await this.ensureBootstrapped(true);
+        return this.rawRequest(method, resource, action, sourceUrl, options, pwsHandler);
+      }
+
+      // For read-only GETs, refresh anonymous CSRF/guest cookies and retry once cleanly in guest mode
+      if (method === "GET") {
+        this.cookies = this.cookies.filter((c) => c.name !== "_auth" && c.name !== "_pinterest_sess");
+        this.appVersion = undefined;
+        await this.ensureBootstrapped(true);
+        return this.rawRequest(method, resource, action, sourceUrl, options, pwsHandler);
+      }
+
+      throw err;
+    }
   }
 
   // --- Search & Discovery ---
@@ -722,7 +1034,7 @@ export class PinterestClient {
         }
         seen.add(pin.id);
         seen.add(key);
-        pins.push(pin);
+        pins.push({ ...pin, query: r.query });
       }
     }
 
@@ -793,7 +1105,8 @@ export class PinterestClient {
   }
 
   public async getHomeFeed(limit = 25, bookmark?: string) {
-    if (!this.isAuthenticated) throw new PinterestError("Login required for home feed.", 401);
+    if (!this.isAuthenticated) await this.recoverSessionSilently();
+    if (!this.isAuthenticated) throw new PinterestError("Login required for home feed. Call auth_ensure or auth_login first.", 401);
     const res = await this.request(
       "GET",
       "UserHomefeedResource",
@@ -904,11 +1217,13 @@ export class PinterestClient {
   // --- Users & Boards ---
 
   public async getMyProfile() {
-    if (!this.isAuthenticated) throw new PinterestError("Login required.", 401);
+    if (!this.isAuthenticated) await this.recoverSessionSilently();
+    if (!this.isAuthenticated) throw new PinterestError("Login required. Call auth_ensure or auth_login first.", 401);
     const settings = await this.request("GET", "UserSettingsResource", "get", "/settings/", {}, "www/settings.js");
     const username = settings.data?.username ?? this.username;
     if (!username) throw new PinterestError("Could not resolve logged-in username.", 401);
     this.username = username;
+    this.lastVerifiedAt = Date.now();
     this.saveSession();
     return this.getUserProfile(username);
   }
@@ -1022,26 +1337,234 @@ export class PinterestClient {
     return { boardId, deleted: true };
   }
 
-  // --- Media Download ---
+  // --- Media Download & Design Reference Contact Sheets ---
 
-  public async bulkDownload(pins: Array<{ id: string; imageUrl?: string; videoUrl?: string }>, outputDir: string) {
+  public async bulkDownload(
+    pins: Array<{ id: string; imageUrl?: string; videoUrl?: string }>,
+    outputDir: string,
+    opts: { concurrency?: number; skipVideos?: boolean } = {}
+  ) {
     fs.mkdirSync(outputDir, { recursive: true });
-    let downloaded = 0;
-    const files: string[] = [];
+    const concurrency = Math.max(1, Math.min(opts.concurrency ?? 6, 12));
+    const files: Array<string | null> = new Array(pins.length).fill(null);
+    const byId: Record<string, string> = {};
+    let idx = 0;
 
-    for (const pin of pins) {
-      const url = pin.videoUrl && !pin.videoUrl.endsWith(".m3u8") ? pin.videoUrl : pin.imageUrl;
-      if (!url) continue;
-      const res = await this.fetchFn(url, { headers: { "User-Agent": UA, Referer: `${BASE}/` } });
-      if (!res.ok) continue;
-      const ext = url.split("?")[0].match(/\.(jpg|jpeg|png|webp|gif|mp4)$/i)?.[0] ?? ".jpg";
-      const file = path.join(outputDir, `${pin.id.replace(/[^a-zA-Z0-9_-]/g, "").slice(0, 24)}${ext}`);
-      fs.writeFileSync(file, Buffer.from(await res.arrayBuffer()));
-      files.push(file);
-      downloaded++;
-    }
-    return { outputDir: path.resolve(outputDir), total: pins.length, downloaded, files };
+    await Promise.all(
+      Array.from({ length: Math.min(concurrency, Math.max(1, pins.length)) }, async () => {
+        while (idx < pins.length) {
+          const i = idx++;
+          const pin = pins[i];
+          const url =
+            !opts.skipVideos && pin.videoUrl && !pin.videoUrl.endsWith(".m3u8") ? pin.videoUrl : pin.imageUrl;
+          if (!url) continue;
+          try {
+            const res = await this.fetchFn(url, { headers: { "User-Agent": UA, Referer: `${BASE}/` } });
+            if (!res.ok) continue;
+            const ext = url.split("?")[0].match(/\.(jpg|jpeg|png|webp|gif|mp4)$/i)?.[0] ?? ".jpg";
+            const file = path.join(outputDir, `${pin.id.replace(/[^a-zA-Z0-9_-]/g, "").slice(0, 24)}${ext}`);
+            fs.writeFileSync(file, Buffer.from(await res.arrayBuffer()));
+            files[i] = file;
+            byId[pin.id] = file;
+          } catch {
+            // skip transient asset failure
+          }
+        }
+      })
+    );
+
+    const saved = files.filter((f): f is string => Boolean(f));
+    return { outputDir: path.resolve(outputDir), total: pins.length, downloaded: saved.length, files: saved, byId };
   }
+
+  /**
+   * Cross-disciplinary design reference curation:
+   * 1. Runs deduplicated bulk search across queries (defaults to 100+ targets)
+   * 2. Downloads reference images concurrently
+   * 3. Writes pins.json manifest + numbered HTML contact sheets (and PNGs if a local Chromium browser is available)
+   */
+  public async curateDesignReferences(opts: {
+    queries: string[];
+    outputDir: string;
+    perQueryLimit?: number;
+    perSheet?: number;
+    renderPng?: boolean;
+    filter?: SearchFilter;
+  }) {
+    const outDir = path.resolve(opts.outputDir);
+    const downloadsDir = path.join(outDir, "downloads");
+    fs.mkdirSync(downloadsDir, { recursive: true });
+
+    const bulk = await this.bulkSearchPins(opts.queries, {
+      perQueryLimit: opts.perQueryLimit ?? 22,
+      concurrency: 4,
+      filter: { excludePromoted: true, ...opts.filter },
+    });
+
+    const imagePins = bulk.pins.filter((p) => !p.isVideo && p.imageUrl);
+    const dl = await this.bulkDownload(imagePins, downloadsDir, { concurrency: 6, skipVideos: true });
+
+    const queryIndexMap = new Map<string, number>();
+    bulk.perQuery.forEach((q, i) => queryIndexMap.set(q.query, i));
+
+    const items = imagePins
+      .filter((p) => Boolean(dl.byId[p.id]))
+      .map((p, i) => ({
+        idx: i + 1,
+        id: p.id,
+        file: path.basename(dl.byId[p.id]),
+        filePath: dl.byId[p.id],
+        title: p.title,
+        description: p.description,
+        width: p.width,
+        height: p.height,
+        dominantColor: p.dominantColor,
+        url: p.url,
+        query: p.query ?? opts.queries[0],
+        queryIndex: queryIndexMap.get(p.query ?? opts.queries[0]) ?? 0,
+      }));
+
+    const manifestPath = path.join(outDir, "pins.json");
+    fs.writeFileSync(
+      manifestPath,
+      JSON.stringify(
+        {
+          queries: opts.queries,
+          totalUniquePins: bulk.totalUniquePins,
+          duplicatesRemoved: bulk.duplicatesRemoved,
+          downloadedCount: items.length,
+          items,
+        },
+        null,
+        2
+      )
+    );
+
+    const perSheet = Math.max(9, Math.min(opts.perSheet ?? 25, 36));
+    const totalSheets = Math.ceil(items.length / perSheet);
+    const htmlSheets: string[] = [];
+    const pngSheets: string[] = [];
+
+    for (let s = 0; s < totalSheets; s++) {
+      const slice = items.slice(s * perSheet, (s + 1) * perSheet);
+      if (slice.length === 0) continue;
+      const htmlPath = path.join(outDir, `contact-sheet-${s + 1}.html`);
+      fs.writeFileSync(htmlPath, buildContactSheetHtml(slice, s + 1, totalSheets), "utf8");
+      htmlSheets.push(htmlPath);
+    }
+
+    const shouldRenderPng = opts.renderPng !== false && this.allowSilentBrowserRecovery;
+    if (shouldRenderPng && htmlSheets.length > 0) {
+      const exe = findLocalBrowsers(process.env.PINTEREST_BROWSER)[0] ?? findPlaywrightChromium();
+      if (exe) {
+        for (const htmlPath of htmlSheets) {
+          const pngPath = htmlPath.replace(/\.html$/, ".png");
+          const ok = await renderHtmlToPng(exe, htmlPath, pngPath);
+          if (ok) pngSheets.push(pngPath);
+        }
+      }
+    }
+
+    return {
+      outputDir: outDir,
+      manifestPath,
+      totalQueries: bulk.totalQueries,
+      totalUniquePins: bulk.totalUniquePins,
+      duplicatesRemoved: bulk.duplicatesRemoved,
+      downloadedCount: items.length,
+      htmlSheets,
+      pngSheets,
+      nextStep:
+        "Inspect the numbered contact sheets visually, cull redundant/off-brief pins down to 5 job-assigned anchors " +
+        "(Spatial/Grid, Color/Light, Typography, Materiality/Controls, Photography), inspect those 5 full-res files in downloads/, " +
+        "then write a Property -> CSS Translation Table before coding.",
+    };
+  }
+}
+
+function buildContactSheetHtml(
+  items: Array<{ idx: number; id: string; filePath: string; title: string; query: string; queryIndex: number }>,
+  sheetIndex: number,
+  totalSheets: number
+): string {
+  const cards = items
+    .map((item) => {
+      const fileUri = "file:///" + item.filePath.replace(/\\/g, "/");
+      const label = (item.title || item.query || item.id).replace(/[<>&"]/g, "").slice(0, 42);
+      return `<figure class="cell"><div class="thumb"><img src="${fileUri}" alt="" /><span class="idx">#${String(
+        item.idx
+      ).padStart(3, "0")}</span></div><figcaption><span class="cat">${item.queryIndex + 1}</span><span class="meta">${label}</span></figcaption></figure>`;
+    })
+    .join("\n");
+
+  return `<!DOCTYPE html><html lang="en"><head><meta charset="UTF-8" /><style>
+*{box-sizing:border-box;margin:0;padding:0}
+body{background:#141414;color:#f2f2ef;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',sans-serif;padding:20px;width:1400px}
+header{display:flex;justify-content:space-between;align-items:baseline;padding-bottom:14px;margin-bottom:16px;border-bottom:1px solid #2e2e2e}
+header h1{font-size:16px;font-weight:600;letter-spacing:.04em}
+header span{font-size:12px;color:#a0a09c}
+.grid{display:grid;grid-template-columns:repeat(5,1fr);gap:14px}
+.cell{background:#1c1c1c;border:1px solid #2c2c2c;overflow:hidden}
+.thumb{position:relative;aspect-ratio:4/3;background:#0e0e0e;overflow:hidden}
+.thumb img{width:100%;height:100%;object-fit:cover;display:block}
+.idx{position:absolute;top:6px;left:6px;background:rgba(14,14,14,.88);color:#fff;font-size:11px;font-weight:700;padding:2px 6px;border:1px solid rgba(255,255,255,.2)}
+figcaption{display:flex;align-items:center;gap:6px;padding:7px 8px;font-size:11px;color:#c8c8c4;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.cat{background:#d9381e;color:#fff;font-weight:700;padding:1px 5px;flex-shrink:0}
+.meta{overflow:hidden;text-overflow:ellipsis}
+</style></head><body>
+<header><h1>PINTEREST CONTACT SHEET ${sheetIndex} / ${totalSheets}</h1><span>Items #${String(items[0].idx).padStart(
+    3,
+    "0"
+  )} to #${String(items[items.length - 1].idx).padStart(3, "0")}</span></header>
+<div class="grid">${cards}</div>
+</body></html>`;
+}
+
+function findPlaywrightChromium(): string | undefined {
+  const pwRoot = path.join(os.homedir(), "AppData", "Local", "ms-playwright");
+  if (!fs.existsSync(pwRoot)) return undefined;
+  try {
+    for (const entry of fs.readdirSync(pwRoot).sort().reverse()) {
+      if (!entry.startsWith("chromium-")) continue;
+      for (const rel of ["chrome-win64/chrome.exe", "chrome-win/chrome.exe", "chrome-linux/chrome"]) {
+        const p = path.join(pwRoot, entry, rel);
+        if (fs.existsSync(p)) return p;
+      }
+    }
+  } catch {
+    // ignore
+  }
+  return undefined;
+}
+
+async function renderHtmlToPng(exe: string, htmlPath: string, pngPath: string): Promise<boolean> {
+  return new Promise((resolve) => {
+    const child = spawn(
+      exe,
+      [
+        "--headless=new",
+        "--disable-gpu",
+        "--no-sandbox",
+        "--allow-file-access-from-files",
+        "--window-size=1400,1260",
+        `--screenshot=${pngPath}`,
+        "file:///" + htmlPath.replace(/\\/g, "/"),
+      ],
+      { stdio: "ignore" }
+    );
+    const timer = setTimeout(() => {
+      child.kill();
+      resolve(false);
+    }, 25_000);
+    child.once("exit", (code) => {
+      clearTimeout(timer);
+      resolve(code === 0 && fs.existsSync(pngPath));
+    });
+    child.once("error", () => {
+      clearTimeout(timer);
+      resolve(false);
+    });
+  });
 }
 
 function extractId(input: string, re: RegExp): string {

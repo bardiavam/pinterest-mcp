@@ -35,6 +35,12 @@ async function main() {
     return;
   }
 
+  if (cmd === "ensure") {
+    const requireAccount = rest.includes("--require-account");
+    console.log(JSON.stringify(await client.ensureAuth({ requireAccount }), null, 2));
+    return;
+  }
+
   if (cmd === "status") {
     console.log(JSON.stringify(client.getStatus(), null, 2));
     return;
@@ -56,9 +62,10 @@ async function main() {
 
 Usage:
   pinterest-mcp                     Start MCP server (stdio)
-  pinterest-mcp login [--force]     Sign in once in your browser (instant next time)
+  pinterest-mcp ensure              Silently recover/verify session for agents (never opens a window)
+  pinterest-mcp login [--force]     Sign in once in your browser (silent recovery first unless --force)
   pinterest-mcp import-cookies      Import cookies from stdin or --file <path>
-  pinterest-mcp status              Show auth status
+  pinterest-mcp status              Show auth status and agent guidance
   pinterest-mcp search <query>      Quick search test
   pinterest-mcp logout              Clear saved session`);
 }

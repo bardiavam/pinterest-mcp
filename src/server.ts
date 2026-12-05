@@ -2,6 +2,18 @@ import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
 import { PinterestClient, PinterestError } from "./pinterest.js";
 
+const SERVER_INSTRUCTIONS = [
+  "Pinterest MCP usage protocol for AI agents:",
+  "1. Agent-first authentication (avoid interrupting the user):",
+  "   - Public search and discovery tools (search_pins, bulk_search_pins, curate_design_references, search_boards, search_users, search_suggestions, get_pin, get_related_pins, get_user_profile, get_user_boards, get_board_pins, bulk_download_pins) work immediately in guest mode or with auto-restored sessions. NEVER ask the user to log in for discovery or design research.",
+  "   - Before calling account-only tools (get_my_profile, get_my_boards, get_home_feed, save_pin, bulk_save_pins, create_pin, delete_pin, create_board, delete_board), call auth_ensure(require_account=true). The server automatically recovers sessions silently from disk, env/cookie exports, or the saved headless browser profile without opening any window.",
+  "   - Only call auth_login if auth_ensure returns actionNeeded='call_auth_login' (or the user explicitly asks to switch accounts).",
+  "2. High-craft visual reference synthesis (for UI, web, or brand design):",
+  "   - Define a 1-sentence brief constraint and semantic tension pair before searching.",
+  "   - Call curate_design_references with 5 cross-disciplinary queries (at least 70% outside web UI: architecture, print/monographs, industrial hardware, material/light studies, <=30% digital craft) at per_query_limit=22 to collect 100+ unique references into numbered contact sheets.",
+  "   - Inspect the contact sheets visually, cull to 5 job-assigned anchors (Spatial/Grid, Color/Light, Typography, Materiality/Controls, Photography), inspect those 5 full-res downloads, and translate observed properties into concrete CSS/design tokens rather than copying UI layouts.",
+].join("\n");
+
 function ok(data: unknown) {
   return { content: [{ type: "text" as const, text: JSON.stringify(data, null, 2) }] };
 }
@@ -44,37 +56,49 @@ function toFilter(args: Record<string, any>) {
 }
 
 export function createServer(client = new PinterestClient()) {
-  const server = new McpServer({ name: "pinterest-mcp", version: "1.0.0" });
+  const server = new McpServer(
+    { name: "pinterest-mcp", version: "1.1.0" },
+    { instructions: SERVER_INSTRUCTIONS }
+  );
 
   // Auth
   server.tool(
     "auth_status",
-    "Check Pinterest login status (also shows progress of a running auth_login).",
+    "Check Pinterest auth status, silent recovery readiness, and progress of a running auth_login.",
     {},
     () => run(async () => client.getStatus())
   );
 
   server.tool(
-    "auth_login",
-    "Log in to Pinterest with the user's own account. If the saved session works, does nothing. Otherwise opens the user's " +
-      "Chrome/Edge/Brave at pinterest.com/login and returns immediately; the user signs in there and then closes the window. " +
-      "Tell the user to sign in, close the window, then call auth_status to confirm.",
+    "auth_ensure",
+    "Agent-first silent session recovery. Automatically reloads session.json, imports local/env cookies, or refreshes the saved browser profile headlessly WITHOUT opening a visible window for the user. Always call this before auth_login.",
     {
-      force: z.boolean().optional().describe("Open the login window even if already logged in (switch account)"),
+      require_account: z
+        .boolean()
+        .optional()
+        .describe("Set true only when private boards, home feed, or write actions are required; false (default) for public search/discovery."),
+      executable_path: z.string().optional().describe("Optional browser binary path for headless profile refresh"),
+    },
+    ({ require_account, executable_path }) =>
+      run(() => client.ensureAuth({ requireAccount: require_account, executablePath: executable_path }))
+  );
+
+  server.tool(
+    "auth_login",
+    "Log in to Pinterest. First runs silent agent recovery (saved session, cookie exports, and headless browser profile refresh) so the user is NOT interrupted unless truly signed out or force=true. Only opens a browser window as a last resort.",
+    {
+      force: z.boolean().optional().describe("Force opening an interactive login window even if already signed in (switch account)"),
       executable_path: z.string().optional().describe("Optional browser binary path"),
       timeout_seconds: z.number().int().min(30).max(900).optional(),
     },
     ({ force, executable_path, timeout_seconds }) =>
-      run(async () => {
-        if (!force && (await client.verifySession())) {
-          return { ...client.getStatus(), note: "Already logged in." };
-        }
-        return client.startLogin({
-          force: true,
+      run(async () =>
+        client.startLogin({
+          force: Boolean(force),
           executablePath: executable_path,
           timeoutMs: timeout_seconds ? timeout_seconds * 1000 : undefined,
-        });
-      })
+        })
+      )
   );
 
   server.tool(
@@ -91,7 +115,7 @@ export function createServer(client = new PinterestClient()) {
   // Search & Discovery
   server.tool(
     "search_pins",
-    "Search Pinterest pins with pagination and filters.",
+    "Search Pinterest pins with pagination and filters (works without login).",
     {
       query: z.string().min(1),
       limit: z.number().int().min(1).max(200).optional(),
@@ -110,7 +134,7 @@ export function createServer(client = new PinterestClient()) {
 
   server.tool(
     "bulk_search_pins",
-    "Run concurrent Pinterest searches across multiple queries with deduplication, filtering, and optional JSON export or media download.",
+    "Run concurrent Pinterest searches across multiple queries with deduplication, filtering, and optional JSON export or media download (works without login).",
     {
       queries: z.array(z.string().min(1)).min(1).max(50),
       per_query_limit: z.number().int().min(1).max(150).optional(),
@@ -127,6 +151,34 @@ export function createServer(client = new PinterestClient()) {
           filter: toFilter(args),
           exportPath: args.export_path,
           downloadDir: args.download_dir,
+        })
+      )
+  );
+
+  server.tool(
+    "curate_design_references",
+    "Pull 100+ deduplicated cross-disciplinary visual references across multiple queries, download images concurrently, and generate numbered visual contact sheets (HTML + PNG) for fast 3-pass art-direction culling. Works without login.",
+    {
+      queries: z
+        .array(z.string().min(1))
+        .min(1)
+        .max(12)
+        .describe("4-6 cross-disciplinary queries (at least 70% outside web UI: architecture, print, industrial design, materiality)"),
+      output_dir: z.string().min(1).describe("Directory to save pins.json, downloads/, and numbered contact sheets"),
+      per_query_limit: z.number().int().min(5).max(50).optional().describe("Default 22 (5 queries x 22 = 100+ pins)"),
+      per_sheet: z.number().int().min(9).max(36).optional().describe("Pins per contact sheet (default 25)"),
+      render_png: z.boolean().optional().describe("Render contact sheets to PNG via headless browser when available (default true)"),
+      ...filterSchema,
+    },
+    (args) =>
+      run(() =>
+        client.curateDesignReferences({
+          queries: args.queries,
+          outputDir: args.output_dir,
+          perQueryLimit: args.per_query_limit,
+          perSheet: args.per_sheet,
+          renderPng: args.render_png,
+          filter: toFilter(args),
         })
       )
   );
@@ -154,7 +206,7 @@ export function createServer(client = new PinterestClient()) {
 
   server.tool(
     "get_home_feed",
-    "Fetch your logged-in Pinterest Home Feed.",
+    "Fetch your logged-in Pinterest Home Feed (auto-recovers saved session silently when possible).",
     { limit: z.number().int().min(1).max(100).optional(), bookmark: z.string().optional() },
     ({ limit, bookmark }) => run(() => client.getHomeFeed(limit, bookmark))
   );
@@ -211,7 +263,7 @@ export function createServer(client = new PinterestClient()) {
   );
 
   // Users & Boards
-  server.tool("get_my_profile", "Get your logged-in Pinterest profile.", {}, () =>
+  server.tool("get_my_profile", "Get your logged-in Pinterest profile (auto-recovers saved session silently).", {}, () =>
     run(() => client.getMyProfile())
   );
 
@@ -224,7 +276,7 @@ export function createServer(client = new PinterestClient()) {
 
   server.tool(
     "get_my_boards",
-    "List all boards on your logged-in account.",
+    "List all boards on your logged-in account (auto-recovers saved session silently).",
     { limit: z.number().int().min(1).max(200).optional() },
     ({ limit }) => run(() => client.getMyBoards(limit))
   );
@@ -263,7 +315,7 @@ export function createServer(client = new PinterestClient()) {
 
   server.tool(
     "bulk_download_pins",
-    "Download images/videos from a board or pin list to a local directory.",
+    "Download images/videos from a board or pin list to a local directory concurrently.",
     {
       output_dir: z.string().min(1),
       board: z.string().optional(),
@@ -275,6 +327,36 @@ export function createServer(client = new PinterestClient()) {
         const list = board ? await client.getBoardPins(board, limit ?? 100) : pins ?? [];
         return client.bulkDownload(list, output_dir);
       })
+  );
+
+  // Reusable MCP Prompt for studio-grade 100+ reference synthesis
+  server.prompt(
+    "design_reference_workflow",
+    "Guide an AI agent through studio-grade 100+ cross-disciplinary Pinterest reference curation, contact-sheet culling, and property-to-token synthesis without copying templates.",
+    {
+      brief: z.string().describe("Short description of the website, product, or brand being designed"),
+      output_dir: z.string().optional().describe("Local directory for downloaded references and contact sheets"),
+    },
+    ({ brief, output_dir }) => ({
+      messages: [
+        {
+          role: "user",
+          content: {
+            type: "text",
+            text: [
+              `Design brief: ${brief}`,
+              "",
+              "Execute the 5-phase Pinterest Design Synthesis workflow:",
+              "1. Write a 1-sentence conceptual constraint and a semantic tension pair before searching.",
+              "2. Call auth_ensure(require_account=false) — never ask the user to log in for discovery.",
+              `3. Call curate_design_references with 5 cross-disciplinary queries (at least 70% outside web UI: architecture, print/monographs, industrial design/hardware, material/light photography, <=30% selective digital craft), per_query_limit=22, output_dir="${output_dir || "./pinterest-refs"}".`,
+              "4. Visually inspect the generated numbered contact sheets, cull 100+ pins down to 5 job-assigned orthogonal anchors (Spatial/Grid, Color/Light, Typography, Materiality/Controls, Photography), and inspect those 5 full-resolution downloads.",
+              "5. Produce a Reference Translation Table mapping each anchor's extracted property to concrete CSS/interaction rules, then build and visually verify across desktop and mobile.",
+            ].join("\n"),
+          },
+        },
+      ],
+    })
   );
 
   return { server, client };

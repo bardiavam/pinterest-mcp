@@ -1,6 +1,6 @@
 {
   "name": "pinterest-mcp",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "description": "Full-featured Pinterest MCP server & CLI client — log in with your own account, bulk search, manage boards/pins/sections, download media, and export moodboards.",
   "type": "module",
   "main": "dist/index.js",
@@ -9,6 +9,7 @@
   },
   "files": [
     "dist",
+    "skills",
     "README.md",
     "LICENSE"
   ],
