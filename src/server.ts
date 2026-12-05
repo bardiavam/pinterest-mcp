@@ -1,173 +1,270 @@
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
-import { PinterestClient } from "./client/pinterest-client.js";
-import { registerAuthTools } from "./tools/auth-tools.js";
-import { registerBoardTools } from "./tools/board-tools.js";
-import { registerPinTools } from "./tools/pin-tools.js";
-import { registerSearchTools } from "./tools/search-tools.js";
-import { registerUserAndMediaTools } from "./tools/user-media-tools.js";
+import { PinterestClient, PinterestError } from "./pinterest.js";
 
-export const SERVER_NAME = "pinterest-mcp";
-export const SERVER_VERSION = "1.0.0";
+function ok(data: unknown) {
+  return { content: [{ type: "text" as const, text: JSON.stringify(data, null, 2) }] };
+}
 
-export function createPinterestMcpServer(client = new PinterestClient()): {
-  server: McpServer;
-  client: PinterestClient;
-} {
-  const server = new McpServer({
-    name: SERVER_NAME,
-    version: SERVER_VERSION,
-  });
+function fail(err: unknown) {
+  const payload =
+    err instanceof PinterestError
+      ? { error: err.message, status: err.status, resource: err.resource }
+      : { error: err instanceof Error ? err.message : String(err) };
+  return { isError: true, content: [{ type: "text" as const, text: JSON.stringify(payload, null, 2) }] };
+}
 
-  // Register all 42 tools
-  registerAuthTools(server, client);
-  registerSearchTools(server, client);
-  registerPinTools(server, client);
-  registerBoardTools(server, client);
-  registerUserAndMediaTools(server, client);
+async function run(fn: () => Promise<unknown>) {
+  try {
+    return ok(await fn());
+  } catch (e) {
+    return fail(e);
+  }
+}
 
-  // Register MCP Resources
-  server.resource(
-    "auth-status",
-    "pinterest://status",
-    {
-      description: "Current Pinterest authentication mode, active profile, and cookie status.",
-      mimeType: "application/json",
-    },
-    async (uri) => ({
-      contents: [
-        {
-          uri: uri.href,
-          mimeType: "application/json",
-          text: JSON.stringify(client.getAuthStatus(), null, 2),
-        },
-      ],
-    })
+const filterSchema = {
+  min_width: z.number().int().min(1).optional(),
+  min_height: z.number().int().min(1).optional(),
+  orientation: z.enum(["portrait", "landscape", "square"]).optional(),
+  only_videos: z.boolean().optional(),
+  exclude_promoted: z.boolean().optional(),
+  domain: z.string().optional(),
+};
+
+function toFilter(args: Record<string, any>) {
+  const f = {
+    minWidth: args.min_width,
+    minHeight: args.min_height,
+    orientation: args.orientation,
+    onlyVideos: args.only_videos,
+    excludePromoted: args.exclude_promoted,
+    domain: args.domain,
+  };
+  return Object.values(f).some((v) => v !== undefined) ? f : undefined;
+}
+
+export function createServer(client = new PinterestClient()) {
+  const server = new McpServer({ name: "pinterest-mcp", version: "1.0.0" });
+
+  // Auth
+  server.tool("auth_status", "Check current Pinterest login status and session path.", {}, () =>
+    run(async () => client.getStatus())
   );
 
-  server.resource(
-    "my-profile",
-    "pinterest://me",
+  server.tool(
+    "auth_login",
+    "Launch a visible browser window to pinterest.com/login, let the user sign in, capture cookies, and close the browser automatically.",
     {
-      description: "Logged-in Pinterest user profile (requires authenticated session).",
-      mimeType: "application/json",
+      executable_path: z.string().optional().describe("Optional browser binary path"),
+      timeout_seconds: z.number().int().min(30).max(600).optional(),
     },
-    async (uri) => {
-      const data = client.getAuthStatus().authenticated
-        ? await client.getMyProfile()
-        : { authenticated: false, message: "Not logged in. Run auth_login_browser or auth_import_cookies." };
-      return {
-        contents: [
-          {
-            uri: uri.href,
-            mimeType: "application/json",
-            text: JSON.stringify(data, null, 2),
-          },
-        ],
-      };
-    }
+    ({ executable_path, timeout_seconds }) =>
+      run(() =>
+        client.login({
+          executablePath: executable_path,
+          timeoutMs: timeout_seconds ? timeout_seconds * 1000 : undefined,
+        })
+      )
   );
 
-  server.resource(
-    "my-boards",
-    "pinterest://me/boards",
-    {
-      description: "All boards belonging to your logged-in Pinterest account.",
-      mimeType: "application/json",
-    },
-    async (uri) => {
-      const data = client.getAuthStatus().authenticated
-        ? await client.getMyBoards({ limit: 100 })
-        : { authenticated: false, boards: [] };
-      return {
-        contents: [
-          {
-            uri: uri.href,
-            mimeType: "application/json",
-            text: JSON.stringify(data, null, 2),
-          },
-        ],
-      };
-    }
+  server.tool(
+    "auth_import_cookies",
+    "Import Pinterest cookies directly (Cookie header string or JSON cookie array).",
+    { cookies: z.string().min(5) },
+    ({ cookies }) => run(() => client.importCookies(cookies))
   );
 
-  // Register MCP Prompts
-  server.prompt(
-    "moodboard-research",
-    "Expand a creative brief into Pinterest search queries, run a deduplicated bulk search, analyze visual trends (colors/domains/ratios), and export a Markdown moodboard.",
-    {
-      topic: z.string().describe("Design theme, aesthetic, or product concept"),
-      output_path: z.string().optional().describe("Optional Markdown/JSON output file path"),
-    },
-    ({ topic, output_path }) => ({
-      messages: [
-        {
-          role: "user",
-          content: {
-            type: "text",
-            text: [
-              `Build a comprehensive Pinterest moodboard for: "${topic}".`,
-              `1. Call search_suggestions for "${topic}" to discover high-signal related terms.`,
-              `2. Select 5-8 complementary queries and call bulk_search_pins (with deduplicate=true, exclude_promoted=true, min_width=600${output_path ? `, export_path="${output_path}"` : ""}).`,
-              `3. Call analyze_search_trends on the top queries to summarize dominant colors, orientations, top domains, and keywords.`,
-              `4. Present the curated moodboard highlights with direct image URLs, color palette, and board recommendations.`,
-            ].join("\n"),
-          },
-        },
-      ],
-    })
+  server.tool("auth_logout", "Clear saved Pinterest session cookies.", {}, () =>
+    run(async () => client.logout())
   );
 
-  server.prompt(
-    "bulk-visual-sourcing",
-    "Bulk-search multiple keywords, filter high-res non-promoted pins, and either save them to a Pinterest board or download them locally.",
+  // Search & Discovery
+  server.tool(
+    "search_pins",
+    "Search Pinterest pins with pagination and filters.",
     {
-      queries: z.string().describe("Comma-separated search queries"),
-      target_board: z.string().optional().describe("Optional board name/ID to save top results into"),
-      download_dir: z.string().optional().describe("Optional folder path to download high-res images"),
+      query: z.string().min(1),
+      limit: z.number().int().min(1).max(200).optional(),
+      bookmark: z.string().optional(),
+      ...filterSchema,
     },
-    ({ queries, target_board, download_dir }) => ({
-      messages: [
-        {
-          role: "user",
-          content: {
-            type: "text",
-            text: [
-              `Run bulk visual sourcing on Pinterest for queries: ${queries}.`,
-              `1. Check auth_status first.`,
-              `2. Run bulk_search_pins with exclude_promoted=true and min_width=700${download_dir ? ` and download_dir="${download_dir}"` : ""}.`,
-              target_board
-                ? `3. If authenticated, find or create board "${target_board}" and use bulk_save_pins to save the top curated results.`
-                : `3. Summarize the best pins grouped by visual angle, with links and dimensions.`,
-            ].join("\n"),
-          },
-        },
-      ],
-    })
+    (args) =>
+      run(() =>
+        client.searchPins(args.query, {
+          limit: args.limit,
+          bookmark: args.bookmark,
+          filter: toFilter(args),
+        })
+      )
   );
 
-  server.prompt(
-    "organize-board",
-    "Inspect one of your Pinterest boards, suggest clean board sections based on pin themes, and organize pins into sections.",
+  server.tool(
+    "bulk_search_pins",
+    "Run concurrent Pinterest searches across multiple queries with deduplication, filtering, and optional JSON export or media download.",
     {
-      board: z.string().describe("Board ID, 'username/board-slug', or board URL"),
+      queries: z.array(z.string().min(1)).min(1).max(50),
+      per_query_limit: z.number().int().min(1).max(150).optional(),
+      concurrency: z.number().int().min(1).max(6).optional(),
+      export_path: z.string().optional(),
+      download_dir: z.string().optional(),
+      ...filterSchema,
     },
-    ({ board }) => ({
-      messages: [
-        {
-          role: "user",
-          content: {
-            type: "text",
-            text: [
-              `Audit and organize Pinterest board "${board}":`,
-              `1. Verify auth_status, then call get_board, get_board_sections, and get_board_pins.`,
-              `2. Group the pins into 3-6 coherent sections based on titles, descriptions, domains, and colors.`,
-              `3. Propose the section plan clearly before calling create_board_section and bulk_move_pins.`,
-            ].join("\n"),
-          },
-        },
-      ],
-    })
+    (args) =>
+      run(() =>
+        client.bulkSearchPins(args.queries, {
+          perQueryLimit: args.per_query_limit,
+          concurrency: args.concurrency,
+          filter: toFilter(args),
+          exportPath: args.export_path,
+          downloadDir: args.download_dir,
+        })
+      )
+  );
+
+  server.tool(
+    "search_boards",
+    "Search public Pinterest boards.",
+    { query: z.string().min(1), limit: z.number().int().min(1).max(50).optional() },
+    ({ query, limit }) => run(() => client.searchBoards(query, limit))
+  );
+
+  server.tool(
+    "search_users",
+    "Search Pinterest users and creators.",
+    { query: z.string().min(1), limit: z.number().int().min(1).max(50).optional() },
+    ({ query, limit }) => run(() => client.searchUsers(query, limit))
+  );
+
+  server.tool(
+    "search_suggestions",
+    "Get Pinterest autocomplete keyword suggestions.",
+    { term: z.string().min(1), count: z.number().int().min(1).max(25).optional() },
+    ({ term, count }) => run(() => client.getSuggestions(term, count))
+  );
+
+  server.tool(
+    "get_home_feed",
+    "Fetch your logged-in Pinterest Home Feed.",
+    { limit: z.number().int().min(1).max(100).optional(), bookmark: z.string().optional() },
+    ({ limit, bookmark }) => run(() => client.getHomeFeed(limit, bookmark))
+  );
+
+  // Pins
+  server.tool(
+    "get_pin",
+    "Get full metadata for a pin by ID or URL.",
+    { pin_id: z.string().min(1) },
+    ({ pin_id }) => run(() => client.getPin(pin_id))
+  );
+
+  server.tool(
+    "get_related_pins",
+    "Get visually related pins for a pin ID or URL.",
+    { pin_id: z.string().min(1), limit: z.number().int().min(1).max(50).optional() },
+    ({ pin_id, limit }) => run(() => client.getRelatedPins(pin_id, limit))
+  );
+
+  server.tool(
+    "save_pin",
+    "Save (repin) a pin to one of your boards.",
+    { pin_id: z.string().min(1), board_id: z.string().min(1), section_id: z.string().optional() },
+    ({ pin_id, board_id, section_id }) => run(() => client.savePin(pin_id, board_id, section_id))
+  );
+
+  server.tool(
+    "bulk_save_pins",
+    "Save multiple pins to a board in bulk.",
+    { pin_ids: z.array(z.string().min(1)).min(1), board_id: z.string().min(1), section_id: z.string().optional() },
+    ({ pin_ids, board_id, section_id }) => run(() => client.bulkSavePins(pin_ids, board_id, section_id))
+  );
+
+  server.tool(
+    "create_pin",
+    "Create a new pin on a board from an image URL.",
+    {
+      board_id: z.string().min(1),
+      title: z.string().min(1),
+      image_url: z.string().url(),
+      description: z.string().optional(),
+      link: z.string().optional(),
+      section_id: z.string().optional(),
+    },
+    ({ board_id, title, image_url, description, link, section_id }) =>
+      run(() => client.createPin({ boardId: board_id, title, imageUrl: image_url, description, link, sectionId: section_id }))
+  );
+
+  server.tool(
+    "delete_pin",
+    "Delete a pin you own.",
+    { pin_id: z.string().min(1) },
+    ({ pin_id }) => run(() => client.deletePin(pin_id))
+  );
+
+  // Users & Boards
+  server.tool("get_my_profile", "Get your logged-in Pinterest profile.", {}, () =>
+    run(() => client.getMyProfile())
+  );
+
+  server.tool(
+    "get_user_profile",
+    "Get any Pinterest user's public profile.",
+    { username: z.string().min(1) },
+    ({ username }) => run(() => client.getUserProfile(username))
+  );
+
+  server.tool(
+    "get_my_boards",
+    "List all boards on your logged-in account.",
+    { limit: z.number().int().min(1).max(200).optional() },
+    ({ limit }) => run(() => client.getMyBoards(limit))
+  );
+
+  server.tool(
+    "get_user_boards",
+    "List public boards for any Pinterest username.",
+    { username: z.string().min(1), limit: z.number().int().min(1).max(200).optional() },
+    ({ username, limit }) => run(() => client.getUserBoards(username, limit))
+  );
+
+  server.tool(
+    "get_board_pins",
+    "Fetch pins inside a board (by board ID, 'username/slug', or URL).",
+    { board: z.string().min(1), limit: z.number().int().min(1).max(300).optional() },
+    ({ board, limit }) => run(() => client.getBoardPins(board, limit))
+  );
+
+  server.tool(
+    "create_board",
+    "Create a new Pinterest board.",
+    {
+      name: z.string().min(1),
+      description: z.string().optional(),
+      privacy: z.enum(["PUBLIC", "SECRET"]).optional(),
+    },
+    ({ name, description, privacy }) => run(() => client.createBoard(name, description, privacy))
+  );
+
+  server.tool(
+    "delete_board",
+    "Delete a board you own.",
+    { board_id: z.string().min(1) },
+    ({ board_id }) => run(() => client.deleteBoard(board_id))
+  );
+
+  server.tool(
+    "bulk_download_pins",
+    "Download images/videos from a board or pin list to a local directory.",
+    {
+      output_dir: z.string().min(1),
+      board: z.string().optional(),
+      pins: z.array(z.object({ id: z.string(), imageUrl: z.string().optional(), videoUrl: z.string().optional() })).optional(),
+      limit: z.number().int().min(1).max(300).optional(),
+    },
+    ({ output_dir, board, pins, limit }) =>
+      run(async () => {
+        const list = board ? await client.getBoardPins(board, limit ?? 100) : pins ?? [];
+        return client.bulkDownload(list, output_dir);
+      })
   );
 
   return { server, client };
