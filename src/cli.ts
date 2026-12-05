@@ -19,7 +19,12 @@ async function main() {
   if (cmd === "login") {
     const exeIdx = rest.indexOf("--executable-path");
     const executablePath = exeIdx !== -1 ? rest[exeIdx + 1] : undefined;
-    console.log(JSON.stringify(await client.login({ executablePath }), null, 2));
+    const status = await client.login({ executablePath, force: rest.includes("--force") });
+    console.log(
+      status.authenticated
+        ? `✓ Logged in${status.username ? ` as @${status.username}` : ""}. Session saved to ${status.sessionPath}`
+        : JSON.stringify(status, null, 2)
+    );
     return;
   }
 
@@ -51,7 +56,7 @@ async function main() {
 
 Usage:
   pinterest-mcp                     Start MCP server (stdio)
-  pinterest-mcp login               Open browser to sign in & save cookies
+  pinterest-mcp login [--force]     Sign in once in your browser (instant next time)
   pinterest-mcp import-cookies      Import cookies from stdin or --file <path>
   pinterest-mcp status              Show auth status
   pinterest-mcp search <query>      Quick search test

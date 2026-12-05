@@ -1,3 +1,4 @@
+import { spawn, type ChildProcess } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -230,6 +231,27 @@ function findLocalBrowsers(explicit?: string): string[] {
   return candidates.filter((p) => fs.existsSync(p));
 }
 
+/** Chrome writes the chosen debugging port to <profile>/DevToolsActivePort when using --remote-debugging-port=0. */
+async function waitForDevToolsPort(profileDir: string, child: ChildProcess, timeoutMs: number): Promise<number> {
+  const file = path.join(profileDir, "DevToolsActivePort");
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    if (child.exitCode !== null) {
+      throw new Error(
+        "Browser exited immediately. If that profile is already open in another window, close it and retry."
+      );
+    }
+    try {
+      const port = Number(fs.readFileSync(file, "utf8").split(/\r?\n/)[0]);
+      if (port > 0) return port;
+    } catch {
+      // not written yet
+    }
+    await new Promise((r) => setTimeout(r, 250));
+  }
+  throw new Error("Timed out waiting for the browser to start.");
+}
+
 export class PinterestClient {
   public readonly sessionPath: string;
   private readonly fetchFn: typeof fetch;
@@ -237,6 +259,9 @@ export class PinterestClient {
   private appVersion?: string;
   private username?: string;
   private updatedAt?: string;
+  private loginState: { state: "idle" | "waiting" | "done" | "error"; message?: string; startedAt?: string } = {
+    state: "idle",
+  };
 
   constructor(opts: { homeDir?: string; fetchImpl?: typeof fetch } = {}) {
     const home = opts.homeDir ?? process.env.PINTEREST_MCP_HOME ?? path.join(os.homedir(), ".pinterest-mcp");
@@ -259,6 +284,7 @@ export class PinterestClient {
       appVersion: this.appVersion,
       updatedAt: this.updatedAt,
       sessionPath: this.sessionPath,
+      login: this.loginState,
     };
   }
 
@@ -316,74 +342,129 @@ export class PinterestClient {
     return this.getStatus();
   }
 
+  /** Dedicated browser profile so you only ever type your password once. */
+  public get browserProfileDir(): string {
+    return path.join(path.dirname(this.sessionPath), "browser-profile");
+  }
+
+  /** Check the saved cookies actually work against Pinterest. */
+  public async verifySession(): Promise<boolean> {
+    if (!this.isAuthenticated) return false;
+    try {
+      await this.getMyProfile();
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
   /**
-   * Launch a real visible browser to pinterest.com/login, let the user sign in,
-   * capture the authenticated cookies, and close the browser automatically.
+   * Start login in the background and return immediately (so MCP tool calls never time out).
+   * Poll `getStatus().login` / the auth_status tool to see when it's done.
    */
-  public async login(opts: { executablePath?: string; timeoutMs?: number } = {}) {
+  public startLogin(opts: { executablePath?: string; timeoutMs?: number; force?: boolean } = {}) {
+    if (this.loginState.state !== "waiting") {
+      this.loginState = {
+        state: "waiting",
+        startedAt: new Date().toISOString(),
+        message:
+          "A browser window is open at pinterest.com/login. Sign in normally (Google/Apple/email all work). " +
+          "It closes by itself when you're in. Call auth_status to check.",
+      };
+      this.login(opts)
+        .then((r) => {
+          this.loginState = { state: "done", message: `Logged in${r.username ? ` as @${r.username}` : ""}.` };
+        })
+        .catch((e) => {
+          this.loginState = { state: "error", message: e instanceof Error ? e.message : String(e) };
+        });
+    }
+    return this.getStatus();
+  }
+
+  /**
+   * Simple login:
+   * 1. If saved cookies still work -> done, nothing opens.
+   * 2. Otherwise open YOUR installed Chrome/Edge/Brave (plain window, own profile folder,
+   *    no automation flags) at pinterest.com/login. Sign in however you like.
+   * 3. As soon as Pinterest marks the session logged in, cookies are saved and the window closes.
+   * The browser profile is kept, so next time it's instant (already signed in -> window flashes and closes).
+   */
+  public async login(opts: { executablePath?: string; timeoutMs?: number; force?: boolean } = {}) {
+    if (!opts.force && (await this.verifySession())) {
+      return { ...this.getStatus(), note: "Already logged in â€” saved session is valid." };
+    }
+
     const { chromium } = await import("playwright-core");
     const timeoutMs = opts.timeoutMs ?? 5 * 60 * 1000;
+    const profileDir = this.browserProfileDir;
+    fs.mkdirSync(profileDir, { recursive: true });
 
-    const paths = findLocalBrowsers(opts.executablePath);
-    let browser: Awaited<ReturnType<typeof chromium.launch>> | undefined;
-    const errors: string[] = [];
+    const exe = findLocalBrowsers(opts.executablePath ?? process.env.PINTEREST_BROWSER)[0];
+    let child: ChildProcess | undefined;
+    let browser: Awaited<ReturnType<typeof chromium.connectOverCDP>> | undefined;
+    let ctx: Awaited<ReturnType<typeof chromium.launchPersistentContext>> | undefined;
 
-    for (const exe of paths) {
-      try {
-        console.error(`[pinterest-mcp] Launching browser: ${exe}`);
-        browser = await chromium.launch({
-          headless: false,
-          executablePath: exe,
-          args: ["--disable-blink-features=AutomationControlled"],
-        });
-        break;
-      } catch (e) {
-        errors.push(`${exe}: ${e instanceof Error ? e.message : String(e)}`);
-      }
-    }
-    if (!browser) {
-      try {
-        browser = await chromium.launch({ headless: false });
-      } catch (e) {
-        errors.push(`Playwright Chromium: ${e instanceof Error ? e.message : String(e)}`);
-      }
-    }
-    if (!browser) {
-      throw new Error(`Could not launch browser.\n${errors.join("\n")}`);
+    if (exe) {
+      // Plain browser process (not Playwright-launched) so Google/Apple sign-in behave normally.
+      fs.rmSync(path.join(profileDir, "DevToolsActivePort"), { force: true });
+      console.error(`[pinterest-mcp] Opening ${path.basename(exe)} â€” sign in to Pinterest in that window.`);
+      child = spawn(
+        exe,
+        [
+          `--user-data-dir=${profileDir}`,
+          "--remote-debugging-port=0",
+          "--no-first-run",
+          "--no-default-browser-check",
+          "--new-window",
+          `${BASE}/login/`,
+        ],
+        { stdio: "ignore" }
+      );
+      const port = await waitForDevToolsPort(profileDir, child, 30_000);
+      browser = await chromium.connectOverCDP(`http://127.0.0.1:${port}`);
+      ctx = browser.contexts()[0];
+    } else {
+      console.error("[pinterest-mcp] No Chrome/Edge/Brave found, using Playwright Chromium.");
+      ctx = await chromium.launchPersistentContext(profileDir, { headless: false, viewport: null });
+      const page = ctx.pages()[0] ?? (await ctx.newPage());
+      await page.goto(`${BASE}/login/`, { waitUntil: "domcontentloaded" }).catch(() => {});
     }
 
     try {
-      const ctx = await browser.newContext({ viewport: { width: 1280, height: 860 }, locale: "en-US" });
-      const page = await ctx.newPage();
-      await page.goto(`${BASE}/login/`, { waitUntil: "domcontentloaded", timeout: 60_000 });
-      await page.bringToFront().catch(() => {});
-
       const deadline = Date.now() + timeoutMs;
       while (Date.now() < deadline) {
-        if (page.isClosed()) throw new Error("Browser closed before login finished.");
-        const cookies = await ctx.cookies(BASE);
-        const authed = cookies.some((c) => c.name === "_auth" && c.value === "1") &&
+        if (child && child.exitCode !== null) throw new Error("Browser window was closed before login finished.");
+        const cookies = await ctx!.cookies([BASE, "https://pinterest.com"]).catch(() => null);
+        if (!cookies) throw new Error("Browser window was closed before login finished.");
+        const authed =
+          cookies.some((c) => c.name === "_auth" && c.value === "1") &&
           cookies.some((c) => c.name === "_pinterest_sess" && c.value);
-        const url = page.url();
-        if (authed && !url.includes("/login") && !url.includes("/auth")) {
-          await new Promise((r) => setTimeout(r, 1200));
-          const all = await ctx.cookies([BASE, "https://pinterest.com"]);
-          this.cookies = all
-            .filter((c) => c.domain.includes("pinterest"))
-            .map((c) => ({ name: c.name, value: c.value, domain: c.domain, path: c.path }));
-          this.appVersion = await page
-            .evaluate(() => document.documentElement.innerHTML.match(/"appVersion":"([^"]+)"/)?.[1])
-            .catch(() => undefined);
+        if (authed) {
+          await new Promise((r) => setTimeout(r, 1500)); // let post-login cookies settle
+          const all = (await ctx!.cookies([BASE, "https://pinterest.com"])).filter((c) =>
+            c.domain.includes("pinterest")
+          );
+          this.cookies = all.map((c) => ({ name: c.name, value: c.value, domain: c.domain, path: c.path }));
+          this.appVersion = undefined; // re-read on next request
           this.username = undefined;
           this.saveSession();
           await this.getMyProfile().catch(() => {});
+          console.error(`[pinterest-mcp] Logged in${this.username ? ` as @${this.username}` : ""}. Session saved.`);
           return this.getStatus();
         }
         await new Promise((r) => setTimeout(r, 1000));
       }
-      throw new Error("Timed out waiting for Pinterest login.");
+      throw new Error(`Timed out after ${Math.round(timeoutMs / 1000)}s waiting for Pinterest login.`);
     } finally {
-      await browser.close().catch(() => {});
+      if (browser) {
+        const cdp = await browser.newBrowserCDPSession().catch(() => undefined);
+        await cdp?.send("Browser.close").catch(() => {});
+        await browser.close().catch(() => {});
+        if (child && child.exitCode === null) child.kill();
+      } else {
+        await ctx?.close().catch(() => {});
+      }
     }
   }
 

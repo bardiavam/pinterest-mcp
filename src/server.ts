@@ -47,24 +47,34 @@ export function createServer(client = new PinterestClient()) {
   const server = new McpServer({ name: "pinterest-mcp", version: "1.0.0" });
 
   // Auth
-  server.tool("auth_status", "Check current Pinterest login status and session path.", {}, () =>
-    run(async () => client.getStatus())
+  server.tool(
+    "auth_status",
+    "Check Pinterest login status (also shows progress of a running auth_login).",
+    {},
+    () => run(async () => client.getStatus())
   );
 
   server.tool(
     "auth_login",
-    "Launch a visible browser window to pinterest.com/login, let the user sign in, capture cookies, and close the browser automatically.",
+    "Log in to Pinterest with the user's own account. If the saved session works, does nothing. Otherwise opens the user's " +
+      "Chrome/Edge/Brave at pinterest.com/login and returns immediately; the window closes itself once signed in. " +
+      "Tell the user to sign in in that window, then call auth_status to confirm.",
     {
+      force: z.boolean().optional().describe("Open the login window even if already logged in (switch account)"),
       executable_path: z.string().optional().describe("Optional browser binary path"),
-      timeout_seconds: z.number().int().min(30).max(600).optional(),
+      timeout_seconds: z.number().int().min(30).max(900).optional(),
     },
-    ({ executable_path, timeout_seconds }) =>
-      run(() =>
-        client.login({
+    ({ force, executable_path, timeout_seconds }) =>
+      run(async () => {
+        if (!force && (await client.verifySession())) {
+          return { ...client.getStatus(), note: "Already logged in." };
+        }
+        return client.startLogin({
+          force: true,
           executablePath: executable_path,
           timeoutMs: timeout_seconds ? timeout_seconds * 1000 : undefined,
-        })
-      )
+        });
+      })
   );
 
   server.tool(
