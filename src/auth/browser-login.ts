@@ -18,6 +18,148 @@ export interface BrowserLoginResult {
   finalUrl: string;
 }
 
+export interface CredentialsLoginOptions {
+  email: string;
+  password: string;
+  executablePath?: string;
+  timeoutMs?: number;
+  onProgress?: (msg: string) => void;
+}
+
+/**
+ * Signs in to Pinterest using email & password inside a local headless Chromium/Helium/Chrome
+ * browser and automatically captures the authenticated session cookies.
+ * Never persists or logs the password, and never attempts to bypass CAPTCHAs or 2FA.
+ */
+export async function loginWithCredentials(
+  options: CredentialsLoginOptions
+): Promise<BrowserLoginResult> {
+  const email = options.email.trim();
+  const password = options.password;
+  if (!email || !password) {
+    throw new Error("Email and password are required.");
+  }
+
+  const timeoutMs = options.timeoutMs ?? 35_000;
+  const log = options.onProgress ?? ((msg: string) => console.error(`[pinterest-mcp] ${msg}`));
+
+  const pw = await import("playwright-core");
+  const browser = await launchSystemBrowser(pw.chromium, options.executablePath, log, true);
+
+  try {
+    const context = await browser.newContext({
+      viewport: { width: 1280, height: 860 },
+      locale: "en-US",
+      userAgent:
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+    });
+    const page = await context.newPage();
+
+    log("Opening Pinterest login page...");
+    await page.goto("https://www.pinterest.com/login/", {
+      waitUntil: "domcontentloaded",
+      timeout: 30_000,
+    });
+
+    const emailInput = page.locator('#email, input[type="email"], input[name="id"]').first();
+    const passInput = page.locator('#password, input[type="password"]').first();
+    await emailInput.waitFor({ state: "visible", timeout: 15_000 });
+    await emailInput.fill(email);
+    await passInput.fill(password);
+
+    const submitBtn = page.locator('button[type="submit"]').first();
+    await submitBtn.click();
+
+    const deadline = Date.now() + timeoutMs;
+    let authenticated = false;
+
+    while (Date.now() < deadline) {
+      const cookies = await context.cookies("https://www.pinterest.com");
+      const authCookie = cookies.find((c) => c.name === "_auth")?.value;
+      const sessCookie = cookies.find((c) => c.name === "_pinterest_sess")?.value;
+      const currentUrl = page.url();
+
+      if (
+        authCookie === "1" &&
+        sessCookie &&
+        !currentUrl.includes("/login") &&
+        !currentUrl.includes("/auth")
+      ) {
+        authenticated = true;
+        break;
+      }
+
+      // Check for visible login error, 2FA, or anti-bot challenge
+      const pageState = await page
+        .evaluate(() => {
+          const text = document.body?.innerText ?? "";
+          const errEl = document.querySelector('[data-test-id="login-error"], #email-error, #password-error, [role="alert"]');
+          const errText = errEl?.textContent?.trim() || "";
+          const hasCaptcha =
+            Boolean(document.querySelector('iframe[src*="recaptcha"], iframe[src*="arkose"], iframe[src*="captcha"]')) ||
+            /verify you.?re human|captcha/i.test(text);
+          const has2FA =
+            /two-factor|verification code|enter the code|security code/i.test(text) &&
+            Boolean(document.querySelector('input[autocomplete="one-time-code"], input[name*="code"], input[id*="code"]'));
+          return { errText, hasCaptcha, has2FA };
+        })
+        .catch(() => ({ errText: "", hasCaptcha: false, has2FA: false }));
+
+      if (pageState.hasCaptcha) {
+        throw new Error(
+          "Pinterest requested a human verification check. Please sign in interactively via 'pinterest-mcp login' in a desktop terminal or use the cookie fallback."
+        );
+      }
+      if (pageState.has2FA) {
+        throw new Error(
+          "Pinterest requested a 2FA verification code. Please sign in interactively via 'pinterest-mcp login' in a desktop terminal or use the cookie fallback."
+        );
+      }
+      if (pageState.errText && pageState.errText.length > 3) {
+        throw new Error(`Pinterest login failed: ${pageState.errText}`);
+      }
+
+      await new Promise((r) => setTimeout(r, 900));
+    }
+
+    if (!authenticated) {
+      throw new Error(
+        "Login did not complete within 35 seconds. Double-check your email/password, or if your account uses Google/Apple SSO use the fallback option below."
+      );
+    }
+
+    await new Promise((r) => setTimeout(r, 1200));
+
+    const rawCookies = await context.cookies([
+      "https://www.pinterest.com",
+      "https://pinterest.com",
+    ]);
+
+    const appVersion = await page
+      .evaluate(() => {
+        const m = document.documentElement.innerHTML.match(/"appVersion":"([^"]+)"/);
+        return m ? m[1] : undefined;
+      })
+      .catch(() => undefined);
+
+    const cookies: CookieEntry[] = rawCookies
+      .filter((c) => c.domain.toLowerCase().includes("pinterest"))
+      .map((c) => ({
+        name: c.name,
+        value: c.value,
+        domain: c.domain,
+        path: c.path,
+        expires: c.expires,
+        httpOnly: c.httpOnly,
+        secure: c.secure,
+      }));
+
+    return { cookies, appVersion, finalUrl: page.url() };
+  } finally {
+    await browser.close().catch(() => {});
+  }
+}
+
 /**
  * Opens a real visible browser window to https://www.pinterest.com/login/ so the user
  * can sign in manually with their own Pinterest account (email/password, Google/Apple SSO,
@@ -191,26 +333,27 @@ function discoverLocalChromiumPaths(): Array<{ label: string; executablePath: st
 async function launchSystemBrowser(
   chromium: typeof import("playwright-core").chromium,
   executablePath: string | undefined,
-  log: (msg: string) => void
+  log: (msg: string) => void,
+  headless = false
 ) {
   const attempts: Array<{ label: string; opts: Parameters<typeof chromium.launch>[0] }> = [];
 
   if (executablePath) {
     attempts.push({
       label: `custom executable (${executablePath})`,
-      opts: { headless: false, executablePath },
+      opts: { headless, executablePath },
     });
   } else {
     for (const found of discoverLocalChromiumPaths()) {
       attempts.push({
         label: `${found.label} (${found.executablePath})`,
-        opts: { headless: false, executablePath: found.executablePath },
+        opts: { headless, executablePath: found.executablePath },
       });
     }
     attempts.push(
-      { label: "Google Chrome channel", opts: { headless: false, channel: "chrome" } },
-      { label: "Microsoft Edge channel", opts: { headless: false, channel: "msedge" } },
-      { label: "Playwright Chromium", opts: { headless: false } }
+      { label: "Google Chrome channel", opts: { headless, channel: "chrome" } },
+      { label: "Microsoft Edge channel", opts: { headless, channel: "msedge" } },
+      { label: "Playwright Chromium", opts: { headless } }
     );
   }
 
