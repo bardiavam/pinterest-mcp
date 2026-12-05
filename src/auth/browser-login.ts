@@ -1,3 +1,6 @@
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
 import type { CookieEntry } from "../types.js";
 
 export interface BrowserLoginOptions {
@@ -120,6 +123,69 @@ export async function loginWithBrowser(
   }
 }
 
+function discoverLocalChromiumPaths(): Array<{ label: string; executablePath: string }> {
+  const candidates: Array<{ label: string; executablePath: string }> = [];
+
+  if (process.env.PINTEREST_MCP_BROWSER_PATH) {
+    candidates.push({
+      label: "PINTEREST_MCP_BROWSER_PATH",
+      executablePath: process.env.PINTEREST_MCP_BROWSER_PATH,
+    });
+  }
+
+  if (process.platform === "win32") {
+    const localAppData = process.env.LOCALAPPDATA ?? path.join(os.homedir(), "AppData", "Local");
+    const programFiles = process.env.ProgramFiles ?? "C:\\Program Files";
+    const programFilesX86 = process.env["ProgramFiles(x86)"] ?? "C:\\Program Files (x86)";
+
+    candidates.push(
+      { label: "Helium", executablePath: path.join(localAppData, "imput", "Helium", "Application", "chrome.exe") },
+      { label: "Google Chrome", executablePath: path.join(programFiles, "Google", "Chrome", "Application", "chrome.exe") },
+      { label: "Google Chrome (x86)", executablePath: path.join(programFilesX86, "Google", "Chrome", "Application", "chrome.exe") },
+      { label: "Google Chrome (Local)", executablePath: path.join(localAppData, "Google", "Chrome", "Application", "chrome.exe") },
+      { label: "Brave", executablePath: path.join(programFiles, "BraveSoftware", "Brave-Browser", "Application", "brave.exe") },
+      { label: "Brave (Local)", executablePath: path.join(localAppData, "BraveSoftware", "Brave-Browser", "Application", "brave.exe") },
+      { label: "Microsoft Edge", executablePath: path.join(programFilesX86, "Microsoft", "Edge", "Application", "msedge.exe") },
+      { label: "Microsoft Edge (x64)", executablePath: path.join(programFiles, "Microsoft", "Edge", "Application", "msedge.exe") },
+      { label: "Vivaldi", executablePath: path.join(localAppData, "Vivaldi", "Application", "vivaldi.exe") },
+      { label: "Chromium", executablePath: path.join(localAppData, "Chromium", "Application", "chrome.exe") }
+    );
+
+    // Check any cached ms-playwright Chromium installations
+    const pwDir = path.join(localAppData, "ms-playwright");
+    if (fs.existsSync(pwDir)) {
+      const dirs = fs
+        .readdirSync(pwDir)
+        .filter((d) => /^chromium-\d+$/.test(d))
+        .sort()
+        .reverse();
+      for (const d of dirs) {
+        candidates.push(
+          { label: `Playwright ${d}`, executablePath: path.join(pwDir, d, "chrome-win64", "chrome.exe") },
+          { label: `Playwright ${d}`, executablePath: path.join(pwDir, d, "chrome-win", "chrome.exe") }
+        );
+      }
+    }
+  } else if (process.platform === "darwin") {
+    candidates.push(
+      { label: "Helium", executablePath: "/Applications/Helium.app/Contents/MacOS/Helium" },
+      { label: "Google Chrome", executablePath: "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome" },
+      { label: "Brave", executablePath: "/Applications/Brave Browser.app/Contents/MacOS/Brave Browser" },
+      { label: "Microsoft Edge", executablePath: "/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge" },
+      { label: "Chromium", executablePath: "/Applications/Chromium.app/Contents/MacOS/Chromium" }
+    );
+  } else {
+    candidates.push(
+      { label: "Google Chrome", executablePath: "/usr/bin/google-chrome" },
+      { label: "Chromium", executablePath: "/usr/bin/chromium" },
+      { label: "Chromium Browser", executablePath: "/usr/bin/chromium-browser" },
+      { label: "Brave", executablePath: "/usr/bin/brave-browser" }
+    );
+  }
+
+  return candidates.filter((c) => fs.existsSync(c.executablePath));
+}
+
 async function launchSystemBrowser(
   chromium: typeof import("playwright-core").chromium,
   executablePath: string | undefined,
@@ -133,9 +199,15 @@ async function launchSystemBrowser(
       opts: { headless: false, executablePath },
     });
   } else {
+    for (const found of discoverLocalChromiumPaths()) {
+      attempts.push({
+        label: `${found.label} (${found.executablePath})`,
+        opts: { headless: false, executablePath: found.executablePath },
+      });
+    }
     attempts.push(
-      { label: "Google Chrome", opts: { headless: false, channel: "chrome" } },
-      { label: "Microsoft Edge", opts: { headless: false, channel: "msedge" } },
+      { label: "Google Chrome channel", opts: { headless: false, channel: "chrome" } },
+      { label: "Microsoft Edge channel", opts: { headless: false, channel: "msedge" } },
       { label: "Playwright Chromium", opts: { headless: false } }
     );
   }
