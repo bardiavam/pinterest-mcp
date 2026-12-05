@@ -15,8 +15,8 @@ node dist/cli.js login
 `pinterest-mcp login` (or the `auth_login` tool from your AI client):
 
 1. If your saved session still works, it just says so. Nothing opens.
-2. Otherwise it opens **your own** Chrome / Edge / Brave / Helium at pinterest.com/login, as a normal window with no automation banner. Sign in however you like: Google, Apple, email, 2FA.
-3. Once you're in, the cookies are saved to `~/.pinterest-mcp/session.json` and the window closes by itself.
+2. Otherwise it opens **your own** Chrome / Edge / Brave / Helium at pinterest.com/login as a completely normal window: no automation and no remote debugging, so Google sign-in works. Sign in however you like.
+3. **Close the window when you're signed in.** The tool then quietly reopens that profile in the background, saves your Pinterest cookies to `~/.pinterest-mcp/session.json`, and you're done.
 
 The browser keeps its own profile (`~/.pinterest-mcp/browser-profile`), so logging in again later is instant. Use `login --force` to switch accounts.
 From an AI client, `auth_login` returns right away so the tool call never times out. Then call `auth_status` to confirm.

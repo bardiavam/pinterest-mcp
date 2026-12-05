@@ -57,8 +57,8 @@ export function createServer(client = new PinterestClient()) {
   server.tool(
     "auth_login",
     "Log in to Pinterest with the user's own account. If the saved session works, does nothing. Otherwise opens the user's " +
-      "Chrome/Edge/Brave at pinterest.com/login and returns immediately; the window closes itself once signed in. " +
-      "Tell the user to sign in in that window, then call auth_status to confirm.",
+      "Chrome/Edge/Brave at pinterest.com/login and returns immediately; the user signs in there and then closes the window. " +
+      "Tell the user to sign in, close the window, then call auth_status to confirm.",
     {
       force: z.boolean().optional().describe("Open the login window even if already logged in (switch account)"),
       executable_path: z.string().optional().describe("Optional browser binary path"),
