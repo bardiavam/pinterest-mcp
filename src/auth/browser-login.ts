@@ -50,10 +50,12 @@ export async function loginWithBrowser(
     const page = await context.newPage();
 
     log("Opening https://www.pinterest.com/login/ — please log in to your Pinterest account in the browser window...");
+    await page.bringToFront().catch(() => {});
     await page.goto("https://www.pinterest.com/login/", {
       waitUntil: "domcontentloaded",
       timeout: 60_000,
     });
+    await page.bringToFront().catch(() => {});
 
     const deadline = Date.now() + timeoutMs;
     let authenticated = false;

@@ -24,7 +24,17 @@
 
 ## 🚀 Quick Start
 
-### 1. Clone & Build
+### Zero-Clone One-Liner (via `npx`)
+
+```bash
+# Sign in interactively (opens Chrome / Helium / Brave / Edge):
+npx -y github:bardiavam/pinterest-mcp login
+
+# Or run directly as an MCP server:
+npx -y github:bardiavam/pinterest-mcp
+```
+
+### Or Clone & Build Locally
 
 ```bash
 git clone https://github.com/bardiavam/pinterest-mcp.git
@@ -62,6 +72,19 @@ export PINTEREST_COOKIES="csrftoken=...; _auth=1; _pinterest_sess=..."
 
 Add to your MCP configuration (`mcp_config.json`, `claude_desktop_config.json`, or `.cursor/mcp.json`):
 
+**Zero-clone (`npx` from GitHub):**
+```json
+{
+  "mcpServers": {
+    "pinterest": {
+      "command": "npx",
+      "args": ["-y", "github:bardiavam/pinterest-mcp"]
+    }
+  }
+}
+```
+
+**Or using a local clone (faster startup):**
 ```json
 {
   "mcpServers": {
