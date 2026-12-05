@@ -4,6 +4,7 @@ import fs from "node:fs";
 import http from "node:http";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
+import { runLoginPortal } from "./auth/login-portal.js";
 import { PinterestClient } from "./client/pinterest-client.js";
 import { createPinterestMcpServer, SERVER_NAME, SERVER_VERSION } from "./server.js";
 
@@ -45,6 +46,7 @@ USAGE:
   pinterest-mcp                           Start MCP server over stdio (default)
   pinterest-mcp --http [--port 3333]      Start MCP server over Streamable HTTP
   pinterest-mcp login [--profile default] Open browser to sign in to your Pinterest account
+  pinterest-mcp login-web [--port 3847]   Start local web login portal (click URL in any browser)
   pinterest-mcp import-cookies [--file f] Import Pinterest cookies (file or stdin)
   pinterest-mcp status                    Show active profile & authentication status
   pinterest-mcp profiles                  List saved account profiles
@@ -163,6 +165,18 @@ async function main(): Promise<void> {
         typeof flags["executable-path"] === "string" ? flags["executable-path"] : undefined;
       const status = await client.loginBrowser({ profile, executablePath: execPath });
       console.log(JSON.stringify(status, null, 2));
+      return;
+    }
+    case "login-web": {
+      const port = flags.port ? Number(flags.port) : 3847;
+      const result = await runLoginPortal(client, {
+        profile,
+        port,
+        onReady: (url) => {
+          console.log(`Open this local link in your browser to connect Pinterest:\n${url}\nWaiting for connection...`);
+        },
+      });
+      console.log(JSON.stringify(result.status, null, 2));
       return;
     }
     case "import-cookies": {

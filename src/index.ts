@@ -4,6 +4,7 @@ export * from "./utils/normalizers.js";
 export * from "./utils/rate-limiter.js";
 export * from "./auth/session-store.js";
 export * from "./auth/browser-login.js";
+export * from "./auth/login-portal.js";
 export * from "./client/http-transport.js";
 export * from "./client/media-service.js";
 export * from "./client/search-service.js";

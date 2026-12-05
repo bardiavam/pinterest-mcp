@@ -4,7 +4,7 @@
 
 [![Node >= 20](https://img.shields.io/badge/node-%3E%3D20-339933?logo=node.js&logoColor=white)](https://nodejs.org)
 [![TypeScript](https://img.shields.io/badge/TypeScript-5.8-3178C6?logo=typescript&logoColor=white)](https://www.typescriptlang.org)
-[![MCP Compatible](https://img.shields.io/badge/MCP-42%20Tools%20%7C%203%20Resources%20%7C%203%20Prompts-E60023)](https://modelcontextprotocol.io)
+[![MCP Compatible](https://img.shields.io/badge/MCP-43%20Tools%20%7C%203%20Resources%20%7C%203%20Prompts-E60023)](https://modelcontextprotocol.io)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 
 ---
@@ -106,13 +106,14 @@ node dist/cli.js --http --port 3333
 
 ---
 
-## 🛠️ Complete Tool Catalog (42 Tools)
+## 🛠️ Complete Tool Catalog (43 Tools)
 
-### Auth & Multi-Profile Session (7)
+### Auth & Multi-Profile Session (8)
 | Tool | Description |
 | :--- | :--- |
 | `auth_status` | Show current auth mode (`authenticated` / `guest`), active profile, username, and cookie status |
-| `auth_login_browser` | Open Chrome/Edge/Chromium to sign in manually and save your Pinterest session |
+| `auth_login_browser` | Open Helium/Chrome/Brave/Edge/Chromium to sign in manually and save your Pinterest session |
+| `auth_login_portal` | Start a secure `127.0.0.1` web login portal and return a clickable URL (works even in headless/sandboxed agent shells without pasting cookies into chat) |
 | `auth_import_cookies` | Import cookies from a raw `Cookie` header, JSON array/storageState, or Netscape `cookies.txt` |
 | `auth_configure_api_v5` | Optionally store an official Pinterest REST API v5 OAuth bearer token |
 | `auth_list_profiles` | List all saved account profiles |

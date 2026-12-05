@@ -29,9 +29,10 @@ describe("MCP Server end-to-end tool/resource/prompt wiring", () => {
     await Promise.all([server.connect(serverTransport), mcpClient.connect(clientTransport)]);
 
     const { tools } = await mcpClient.listTools();
-    expect(tools.length).toBe(42);
+    expect(tools.length).toBe(43);
     const toolNames = new Set(tools.map((t) => t.name));
     expect(toolNames.has("auth_login_browser")).toBe(true);
+    expect(toolNames.has("auth_login_portal")).toBe(true);
     expect(toolNames.has("auth_import_cookies")).toBe(true);
     expect(toolNames.has("bulk_search_pins")).toBe(true);
     expect(toolNames.has("save_pin")).toBe(true);

@@ -1,5 +1,6 @@
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
+import { startLoginPortal } from "../auth/login-portal.js";
 import type { PinterestClient } from "../client/pinterest-client.js";
 import { runTool } from "./helpers.js";
 
@@ -36,6 +37,37 @@ export function registerAuthTools(server: McpServer, client: PinterestClient): v
           executablePath: executable_path,
         })
       )
+  );
+
+  server.tool(
+    "auth_login_portal",
+    "Start a secure local (127.0.0.1) web login page and immediately return a clickable URL so the user can connect their Pinterest account directly from their own browser (Helium/Chrome/Brave/Edge/Firefox) without pasting cookies into chat. Ideal for sandboxed, headless, or remote AI agent environments.",
+    {
+      profile: z.string().optional().describe("Named account profile to save into (default: active profile)"),
+      port: z.number().int().min(1024).max(65535).optional().describe("Preferred localhost port (default: 3847)"),
+      timeout_seconds: z
+        .number()
+        .int()
+        .min(60)
+        .max(900)
+        .optional()
+        .describe("How long to keep the portal alive waiting for the user (default: 600s)"),
+    },
+    async ({ profile, port, timeout_seconds }) =>
+      runTool(async () => {
+        const handle = await startLoginPortal(client, {
+          profile,
+          port,
+          timeoutMs: timeout_seconds ? timeout_seconds * 1000 : undefined,
+        });
+        return {
+          portalUrl: handle.url,
+          port: handle.port,
+          profile: profile ?? client.transport.activeProfile,
+          instructions:
+            "Open the portalUrl in your browser (Helium/Chrome/Brave/Edge/Firefox) to connect your Pinterest account locally. Once connected, call auth_status to verify.",
+        };
+      })
   );
 
   server.tool(
