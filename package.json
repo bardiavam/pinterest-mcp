@@ -1,0 +1,56 @@
+{
+  "name": "pinterest-mcp",
+  "version": "1.0.0",
+  "description": "Full-featured Pinterest MCP server & CLI client — log in with your own account, bulk search, manage boards/pins/sections, download media, and export moodboards.",
+  "type": "module",
+  "main": "dist/index.js",
+  "bin": {
+    "pinterest-mcp": "dist/cli.js"
+  },
+  "files": [
+    "dist",
+    "README.md",
+    "LICENSE"
+  ],
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "dev": "tsx src/cli.ts",
+    "start": "node dist/cli.js",
+    "test": "vitest run",
+    "test:watch": "vitest",
+    "test:live": "tsx scripts/live-smoke.ts",
+    "typecheck": "tsc --noEmit"
+  },
+  "keywords": [
+    "mcp",
+    "model-context-protocol",
+    "pinterest",
+    "pinterest-api",
+    "pinterest-client",
+    "bulk-search",
+    "ai-agent",
+    "claude",
+    "cursor",
+    "antigravity"
+  ],
+  "author": "bardiavam",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/bardiavam/pinterest-mcp.git"
+  },
+  "engines": {
+    "node": ">=20.0.0"
+  },
+  "dependencies": {
+    "@modelcontextprotocol/sdk": "^1.12.0",
+    "playwright-core": "^1.52.0",
+    "zod": "^3.24.2"
+  },
+  "devDependencies": {
+    "@types/node": "^22.15.0",
+    "tsx": "^4.19.4",
+    "typescript": "^5.8.3",
+    "vitest": "^3.1.3"
+  }
+}

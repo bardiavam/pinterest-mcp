@@ -1,0 +1,14 @@
+node_modules/
+dist/
+coverage/
+*.log
+.env
+.env.local
+.DS_Store
+Thumbs.db
+downloads/
+exports/
+.pinterest-mcp/
+session.json
+cookies.json
+cookies.txt
